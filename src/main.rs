@@ -423,6 +423,12 @@ fn parse_cli_options(args: impl IntoIterator<Item = String>) -> Result<CliOption
             "shell-action" if command_args.len() != 1 => {
                 return Err(anyhow!("shell-action requires one JSON request"));
             }
+            "invite-to-campaign" if command_args.len() == 1
+                && uuid::Uuid::parse_str(&command_args[0]).is_ok() => {}
+            "invite-to-campaign" => return Err(anyhow!("invite-to-campaign requires a Campaign UUID")),
+            "open-fellowship" if command_args.len() <= 1
+                && command_args.iter().all(|value| uuid::Uuid::parse_str(value).is_ok()) => {}
+            "open-fellowship" => return Err(anyhow!("open-fellowship takes an optional Campaign UUID")),
             "portals" => {}
             "shell-hero" if command_args.len() != 1 => {
                 return Err(anyhow!("shell-hero requires one JSON request"));
@@ -462,6 +468,8 @@ fn print_cli_help() {
     println!("  export                         Export the complete profile backup");
     println!("  import                         Import the complete profile backup");
     println!("  backup                         Copy the local database");
+    println!("  invite-to-campaign <campaign-id>  Open the Fellowship invitation form");
+    println!("  open-fellowship [campaign-id]  Open Fellowship or a shared Campaign");
     println!("  campaign-export <name|id> [file]");
     println!("                                 Export reusable Campaign structure only");
     println!("  campaign-import <file> [--confirm]");
@@ -508,6 +516,7 @@ async fn main() -> Result<()> {
     // Checa si corrieron el binario con un subcomando (export / import / backup / --version)
     if let Some(cmd) = options.command.as_deref() {
         match cmd {
+            "open-fellowship" | "invite-to-campaign" => {}
             "sync-json" => {
                 let path=storage::get_storage_dir()?.join("questline.db");
                 questline::sync_control::run_stream(&path)?;
@@ -941,6 +950,24 @@ async fn main() -> Result<()> {
             return Err(e);
         }
     };
+
+    if options.command.as_deref() == Some("open-fellowship") && app.user.is_some() {
+        let requested = options.command_args.first().and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let campaign = requested.and_then(|id| app.projects.iter().find(|project|
+            project.id == id && project.is_shared && !project.archived && !project.completed));
+        if let Some(campaign) = campaign {
+            app.active_project_id = Some(campaign.id);
+            app.active_screen = ActiveScreen::Workspace;
+            app.workspace_tab_idx = 0;
+            app.workspace_sidebar_focused = false;
+        } else {
+            app.active_screen = ActiveScreen::Fellowship;
+        }
+    }
+
+    if options.command.as_deref() == Some("invite-to-campaign") && app.user.is_some() {
+        app.open_campaign_invitation(uuid::Uuid::parse_str(&options.command_args[0])?);
+    }
 
     let startup_duration = startup_start.elapsed();
     questline::services::log_structured(
@@ -3508,6 +3535,16 @@ mod cli_tests {
 
     // Los dos easter eggs parsean como cualquier subcomando pero nunca salen en
     // --help. Si alguien los agrega ahí, este test no lo atrapa; el de abajo sí.
+    #[test]
+    fn fellowship_launcher_accepts_an_optional_campaign_uuid() {
+        let id = "12345678-1234-5678-9abc-123456789abc";
+        let parsed = parse_cli_options(["--profile", "companion", "open-fellowship", id].map(String::from)).unwrap();
+        assert_eq!(parsed.command.as_deref(), Some("open-fellowship"));
+        assert_eq!(parsed.command_args, [id]);
+        assert!(parse_cli_options(["open-fellowship"].map(String::from)).is_ok());
+        assert!(parse_cli_options(["open-fellowship", "not-an-id"].map(String::from)).is_err());
+    }
+
     #[test]
     fn hidden_games_parse_as_bare_subcommands() {
         for command in ["archive", "backlog"] {

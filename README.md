@@ -8,7 +8,7 @@
 
 [Download](https://questlinecli.com) &nbsp;|&nbsp; [Website](https://questlinecli.com) &nbsp;|&nbsp; [Releases](https://github.com/gibranlp/Questline-cli/releases)
 
-Current release: **2.0.4**.
+Current release: **2.0.5**.
 
 ---
 
@@ -419,6 +419,12 @@ If Questline helps you on your adventures, consider starring the repository and 
 ---
 
 ## Changelog
+
+### v2.0.5 — Campaign Sharing
+
+- Invite Companions to a specific campaign from the CLI or from the SpectrumOS Questline widget.
+- Refresh Fellowship invitations during background sync and apply accepted invitations without overwriting newer campaign data.
+- Protect shared Scrolls against stale edits and enforce read-only access when saving.
 
 ### v2.0.4 — Music and Savings
 *November 26, 2026*

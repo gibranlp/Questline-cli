@@ -75,6 +75,7 @@ pub struct EditorState {
     pub project_choices: Vec<(uuid::Uuid, String)>,
     pub project_choice_idx: usize,
     pub saved_title: String,
+    pub save_conflict: bool,
     pub saved_content: String,
     pub saved_project_id: uuid::Uuid,
     pub confirm_close: bool,
@@ -158,6 +159,7 @@ impl EditorState {
             project_choices: Vec::new(),
             project_choice_idx: 0,
             saved_title,
+            save_conflict: false,
             saved_content,
             saved_project_id: project_id,
             confirm_close: false,
@@ -206,6 +208,7 @@ impl EditorState {
 
     pub fn mark_saved(&mut self, note_id: uuid::Uuid) {
         self.note_id = Some(note_id);
+        self.save_conflict = false;
         self.saved_title = self.title.clone();
         self.saved_content = self.get_content();
         self.saved_project_id = self.project_id;
@@ -216,6 +219,7 @@ impl EditorState {
     pub fn autosave_due(&self, interval: std::time::Duration) -> bool {
         self.has_unsaved_changes()
             && !self.confirm_close
+            && !self.save_conflict
             && self.autosave_timer.elapsed() >= interval
     }
 
@@ -1658,7 +1662,9 @@ pub fn draw_in_area(
         Span::styled(format!(" {} ", mode_str), mode_style),
         Span::styled("  ", Style::default()),
     ];
-    if state
+    if state.save_conflict {
+        status_spans.push(Span::styled("Save blocked · draft open  ", Style::default().fg(theme.warning)));
+    } else if state
         .last_autosaved_at
         .map(|saved_at| saved_at.elapsed().as_secs() < 4)
         .unwrap_or(false)

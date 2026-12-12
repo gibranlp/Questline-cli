@@ -105,6 +105,10 @@ fn sync_mode(path: &Path, manual: bool) -> Result<()> {
     drop(startup_lock);
     let engine = SyncEngine::new(&db, &identity, &device, Some(&config.server_url))?;
     let result = engine.sync();
+    if result.is_ok() {
+        let client = crate::services::ApiClient::new(&config.server_url, identity.clone(), &device);
+        let _ = crate::app::App::refresh_fellowship_invitations(&db, &client, manual);
+    }
     if let Ok(_status_lock) = db.lock_sync() {
         let still_current = db
             .get_setting("_profile_identity")?

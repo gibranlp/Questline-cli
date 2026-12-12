@@ -2250,9 +2250,15 @@ impl Database {
     }
 
     pub fn update_note(&self, note: &Note) -> Result<()> {
-        let updated_at = Utc::now();
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
+        Self::update_note_on(&tx, note)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn update_note_on(conn: &Connection, note: &Note) -> Result<()> {
+        let updated_at = Utc::now();
+        conn.execute(
             "UPDATE notes SET project_id = ?1, title = ?2, markdown_content = ?3, updated_at = ?4, sharing_permission = ?5, codex_id = ?6 WHERE id = ?7",
             params![
                 note.project_id.map(|id| id.to_string()),
@@ -2264,14 +2270,43 @@ impl Database {
                 note.id.to_string()
             ],
         )?;
-        Self::log_change_on(&tx, "note", &note.id.to_string(), "update")?;
+        Self::log_change_on(conn, "note", &note.id.to_string(), "update")?;
         let mut revision_note = note.clone();
         revision_note.updated_at = updated_at;
         if let Ok(content_json) = serde_json::to_string(&revision_note) {
-            Self::create_revision_on(&tx, "note", &note.id.to_string(), &content_json)?;
+            Self::create_revision_on(conn, "note", &note.id.to_string(), &content_json)?;
         }
-        tx.commit()?;
         Ok(())
+    }
+
+    pub fn update_shared_scroll(
+        &self,
+        note_id: Uuid,
+        identity: &str,
+        expected: (Uuid, &str, &str),
+        updated: (Uuid, &str, &str),
+    ) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1)",
+            [note_id.to_string()], |row| row.get(0))?;
+        if !exists { return Ok(false); }
+        let mut note = self.get_note_by_id(note_id)?;
+        let (project_id, title, content) = expected;
+        if updated.0 != project_id
+            || note.project_id != Some(project_id)
+            || note.title != title
+            || !note.markdown_content.lines().eq(content.lines())
+            || (note.sharing_permission == "read_only" && note.owner_identity.as_deref() != Some(identity))
+            || !matches!(self.get_member_role(&project_id.to_string(), identity)?.as_deref(),
+                Some("Owner" | "Steward" | "Companion"))
+        {
+            return Ok(false);
+        }
+        note.title = updated.1.to_string();
+        note.markdown_content = updated.2.to_string();
+        Self::update_note_on(&tx, &note)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn move_note(&self, note_id: Uuid, project_id: Uuid, codex_id: Option<Uuid>) -> Result<()> {
@@ -5488,7 +5523,8 @@ impl Database {
               project_name_nonce=excluded.project_name_nonce,
               project_name_ciphertext=excluded.project_name_ciphertext,
               project_id_nonce=excluded.project_id_nonce,
-              project_id_ciphertext=excluded.project_id_ciphertext",
+              project_id_ciphertext=excluded.project_id_ciphertext
+             WHERE invitations.status = 'Pending'",
             params![
                 invite.id,
                 invite.project_id,
@@ -5549,6 +5585,64 @@ impl Database {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn apply_accepted_fellowship(
+        &self,
+        invitation: &EncryptedInvitationRecord,
+        project_id: Uuid,
+        project_name: &str,
+        project_key: &[u8; 32],
+        username: &str,
+    ) -> Result<()> {
+        let project_id = project_id.to_string();
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE invitations SET status = 'Accepted' WHERE id = ?1 AND status = 'Pending'
+             AND routing_id = ?2 AND invitee_identity = ?3",
+            params![invitation.id, invitation.routing_id, invitation.invitee_identity],
+        )?;
+        if changed == 0 {
+            anyhow::ensure!(
+                self.get_encrypted_invitation(&invitation.id)?.is_some_and(|current|
+                    current.status == "Accepted" && current.routing_id == invitation.routing_id
+                    && current.invitee_identity == invitation.invitee_identity),
+                "Fellowship invitation changed before it could be saved"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.is_project_route_revoked(&invitation.routing_id)?,
+            "This Fellowship invitation has been superseded"
+        );
+        if let Some((route, _)) = self.get_project_encryption_key(&project_id)? {
+            anyhow::ensure!(route == invitation.routing_id, "This Fellowship invitation has been superseded");
+        }
+
+        // La invitación sirve para abrir la campaña; el historial del dueño trae sus datos reales.
+        tx.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at, owner_identity, owner_username, is_shared)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
+             ON CONFLICT(id) DO UPDATE SET is_shared = 1,
+                 owner_identity = COALESCE(projects.owner_identity, excluded.owner_identity),
+                 owner_username = COALESCE(projects.owner_username, excluded.owner_username)",
+            params![project_id, project_name, invitation.created_at, DateTime::<Utc>::UNIX_EPOCH.to_rfc3339(),
+                invitation.inviter_identity, invitation.inviter_username],
+        )?;
+        for (identity, name, role) in [
+            (invitation.inviter_identity.as_str(), invitation.inviter_username.as_str(), "Owner"),
+            (invitation.invitee_identity.as_str(), username, invitation.role.as_str()),
+        ] {
+            tx.execute(
+                "INSERT OR IGNORE INTO project_members (project_id, user_identity, user_username, role)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![project_id, identity, name, role],
+            )?;
+        }
+        // Solo la llave de cuenta debe viajar a los demás dispositivos de esta persona.
+        self.save_project_encryption_key(&project_id, &invitation.routing_id, project_key)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn update_invitation_status(&self, invite_id: &str, status: &str) -> Result<()> {
@@ -7097,6 +7191,70 @@ impl Database {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn accepting_fellowship_keeps_server_history_authoritative() {
+        let db = Database::new(Path::new(":memory:")).unwrap();
+        let project_id = Uuid::new_v4();
+        let invitation = EncryptedInvitationRecord {
+            id: "invite".into(), project_id: "route".into(), project_name: "[encrypted]".into(),
+            inviter_identity: "owner".into(), inviter_username: "Owner".into(),
+            invitee_identity: "guest".into(), role: "Companion".into(), status: "Pending".into(),
+            created_at: Utc::now().to_rfc3339(), routing_id: "route".into(),
+            inviter_encryption_key: String::new(), key_nonce: String::new(), key_ciphertext: String::new(),
+            project_name_nonce: String::new(), project_name_ciphertext: String::new(),
+            project_id_nonce: String::new(), project_id_ciphertext: String::new(),
+        };
+        db.upsert_encrypted_invitation(&invitation).unwrap();
+        db.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_membership BEFORE INSERT ON project_members
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        ).unwrap();
+        assert!(db.apply_accepted_fellowship(&invitation, project_id, "Initial", &[3; 32], "Guest").is_err());
+        assert!(db.get_projects().unwrap().is_empty());
+        assert_eq!(db.get_encrypted_invitation("invite").unwrap().unwrap().status, "Pending");
+        db.conn.execute_batch("DROP TRIGGER fail_membership").unwrap();
+        db.apply_accepted_fellowship(&invitation, project_id, "Initial", &[3; 32], "Guest").unwrap();
+        assert_eq!(db.get_member_role(&project_id.to_string(), "guest").unwrap().as_deref(), Some("Companion"));
+        assert_eq!(db.get_projects().unwrap()[0].updated_at, DateTime::<Utc>::UNIX_EPOCH);
+        db.conn.execute("UPDATE projects SET name = 'Latest' WHERE id = ?1", [project_id.to_string()]).unwrap();
+        db.apply_accepted_fellowship(&invitation, project_id, "Initial", &[3; 32], "Guest").unwrap();
+        assert_eq!(db.get_projects().unwrap()[0].name, "Latest");
+        db.upsert_encrypted_invitation(&invitation).unwrap();
+        assert_eq!(db.get_encrypted_invitation("invite").unwrap().unwrap().status, "Accepted");
+        let events = db.get_pending_sync_log_batch_after(100, 0).unwrap();
+        assert_eq!(events.iter().map(|(_, kind, _, _, _)| kind.as_str()).collect::<Vec<_>>(), ["project_key"]);
+    }
+
+    #[test]
+    fn shared_scroll_rejects_stale_and_read_only_edits() {
+        let db = Database::new(Path::new(":memory:")).unwrap();
+        let project_id = Uuid::new_v4();
+        let note_id = Uuid::new_v4();
+        let now = Utc::now();
+        db.insert_project(&Project {
+            id: project_id, name: "Team".into(), description: None, created_at: now, updated_at: now,
+            archived: false, completed: false, owner_identity: Some("owner".into()),
+            owner_username: Some("Owner".into()), is_shared: true,
+        }).unwrap();
+        db.add_project_member(&project_id.to_string(), "guest", "Guest", "Companion").unwrap();
+        db.insert_note(&Note {
+            id: note_id, project_id: Some(project_id), title: "Plan".into(), markdown_content: "Original".into(),
+            created_at: now, updated_at: now, sharing_permission: "collaborative".into(), codex_id: None,
+            owner_identity: Some("owner".into()),
+        }).unwrap();
+        assert!(db.update_shared_scroll(note_id, "guest", (project_id, "Plan", "Original"),
+            (project_id, "Plan", "Latest")).unwrap());
+        assert!(!db.update_shared_scroll(note_id, "guest", (project_id, "Plan", "Original"),
+            (project_id, "Plan", "Stale draft")).unwrap());
+        let mut note = db.get_note_by_id(note_id).unwrap();
+        assert_eq!(note.markdown_content, "Latest");
+        note.sharing_permission = "read_only".into();
+        db.update_note(&note).unwrap();
+        assert!(!db.update_shared_scroll(note_id, "guest", (project_id, "Plan", "Latest"),
+            (project_id, "Plan", "Overwrite")).unwrap());
+        assert_eq!(db.get_note_by_id(note_id).unwrap().markdown_content, "Latest");
+    }
 
     #[test]
     fn bundled_sqlite_contains_the_wal_reset_fix() {

@@ -155,7 +155,7 @@ fn creation_id(request: &Value) -> Result<Uuid> {
 
 pub fn run(path: &Path, request: &Value) -> Result<Value> {
     if request["action"].as_str() == Some("capabilities") {
-        return Ok(json!({"treasury_fields": true, "savings_accounts": true, "task_recurrence": true, "task_live_refresh": true,
+        return Ok(json!({"treasury_fields": true, "savings_accounts": true, "task_recurrence": true, "task_live_refresh": true, "widget_campaign_invite": true,
             "treasury_defaults": {
                 "accounts": crate::services::treasury::DEFAULT_ACCOUNTS.iter().map(|(name, kind)| json!({"name":name,"kind":kind.as_str()})).collect::<Vec<_>>(),
                 "categories": crate::services::treasury::DEFAULT_CATEGORIES.iter().map(|(name, kind)| json!({"name":name,"entry_type":kind.as_str()})).collect::<Vec<_>>()
@@ -208,6 +208,20 @@ pub fn run(path: &Path, request: &Value) -> Result<Value> {
     app.external_notifications = false;
     let result: Result<Value> = (|| {
     match action {
+        "invite_campaign" => {
+            let id = id_field(request, "project_id")?;
+            let identity = crate::services::identity::normalize_companion_key(field(request, "companion_key")?)?;
+            anyhow::ensure!(identity != app.identity.public_key.to_ascii_lowercase(), "Your own Companion Key cannot be invited.");
+            let role = field(request, "role")?;
+            anyhow::ensure!(crate::background_sync::cloud_enabled(&app.db, &crate::services::config::Config::load()?)?, "Enable Cloud Sync before inviting a Companion");
+            let client = crate::services::ApiClient::new(&app.server_url, app.identity.clone(), &app.device_id);
+            let raw = client.send_request("GET", &format!("encryption/key?identity={identity}"), "")?;
+            let companion: Value = serde_json::from_str(&raw)?;
+            let key = companion["public_key"].as_str().context("Questline could not verify this Companion Key")?;
+            let name = companion["username"].as_str().filter(|value| !value.trim().is_empty()).unwrap_or("Companion");
+            let message = app.send_campaign_invitation(id, &identity, name, role, key)?;
+            Ok(json!({"message": message}))
+        }
         "drink_water" => crate::desktop_hydration::drink(&mut app,request["reminder_token"].as_str().unwrap_or("")),
         "dismiss_hydration_reminder" => crate::desktop_hydration::dismiss(&app.db,request["reminder_token"].as_str().unwrap_or("")),
         "create_sidequest" | "update_sidequest" => {

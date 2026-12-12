@@ -116,7 +116,7 @@ ensure_target() {
         return
     fi
     # System Rust: check if target is already available
-    if cargo build --target "$target" --dry-run --manifest-path /dev/null 2>&1 | grep -q "error\[E0463\]"; then
+    if cargo build --target "$target" --dry-run --manifest-path /dev/null 2>&1 | grep "error\[E0463\]" >/dev/null; then
         echo -e "  ${YELLOW}Warning: target $target may not be installed.${RESET}"
         echo -e "  ${DIM}Install rustup to manage targets: https://rustup.rs${RESET}"
     fi

@@ -6097,50 +6097,13 @@ impl App {
             ));
         }
 
-        let new_proj = Project {
-            id: project_uuid,
-            name: restored_project_name.clone(),
-            description: Some("Fellowship shared project".to_string()),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            archived: false,
-            completed: false,
-            owner_identity: Some(invite.3.clone()),
-            owner_username: Some(invite.4.clone()),
-            is_shared: true,
-        };
-        if let Some(mut existing) = self
-            .db
-            .get_projects()?
-            .into_iter()
-            .find(|project| project.id == project_uuid)
-        {
-            existing.name = restored_project_name.clone();
-            existing.owner_identity = Some(invite.3.clone());
-            existing.owner_username = Some(invite.4.clone());
-            existing.is_shared = true;
-            self.db.update_project(&existing)?;
-        } else {
-            self.db.insert_project(&new_proj)?;
-        }
-        self.db.save_project_encryption_key(
-            &restored_project_id,
-            &encrypted.routing_id,
+        self.db.apply_accepted_fellowship(
+            &encrypted,
+            project_uuid,
+            &restored_project_name,
             &project_key,
-        )?;
-        self.db.add_project_member(
-            &restored_project_id,
-            &invite.3,
-            &invite.4,
-            "Owner",
-        )?;
-        self.db.add_project_member(
-            &restored_project_id,
-            &self.identity.public_key,
             &my_username,
-            &invite.6,
         )?;
-        self.db.update_invitation_status(&invite.0, "Accepted")?;
 
         if self
             .db
@@ -8960,93 +8923,11 @@ impl App {
                                 let selected_role = roles[r_idx];
 
                                 if self.config.sync_enabled {
-                                    let client = crate::services::api_client::ApiClient::new(
-                                        &self.server_url,
-                                        self.identity.clone(),
-                                        &self.device_id,
-                                    );
-                                    let recipient_key = recipient_key
-                                        .as_deref()
-                                        .expect("recipient key was verified above");
-                                    let (routing_id, project_key) = self
-                                        .db
-                                        .ensure_project_encryption_key(&proj.id.to_string())?;
-                                    let (key_nonce, key_ciphertext) =
-                                        crate::services::encryption::wrap_project_key(
-                                            &self.identity,
-                                            recipient_key,
-                                            &routing_id,
-                                            &project_key,
-                                        )?;
-                                    let (project_name_nonce, project_name_ciphertext) =
-                                        crate::services::encryption::encrypt_project_payload(
-                                            &project_key,
-                                            &proj.name,
-                                            &format!("questline/fellowship/name/v1/{}", routing_id),
-                                        )?;
-                                    let (project_id_nonce, project_id_ciphertext) =
-                                        crate::services::encryption::encrypt_project_payload(
-                                            &project_key,
-                                            &proj.id.to_string(),
-                                            &format!("questline/fellowship/id/v1/{}", routing_id),
-                                        )?;
-                                    let inviter_encryption_key =
-                                        crate::services::encryption::fellowship_public_key(
-                                            &self.identity,
-                                        )?;
-                                    let body = serde_json::json!({
-                                        "project_id": proj.id.to_string(),
-                                        "project_name": "[encrypted]",
-                                        "invitee_identity": id_str.clone(),
-                                        "role": selected_role.to_string(),
-                                        "routing_id": routing_id,
-                                        "inviter_encryption_key": inviter_encryption_key,
-                                        "key_nonce": key_nonce,
-                                        "key_ciphertext": key_ciphertext,
-                                        "project_name_nonce": project_name_nonce,
-                                        "project_name_ciphertext": project_name_ciphertext,
-                                        "project_id_nonce": project_id_nonce,
-                                        "project_id_ciphertext": project_id_ciphertext
-                                    })
-                                    .to_string();
-                                    match client.send_request("POST", "invite", &body) {
-                                        Ok(_) => {
-                                            // Do not expose a Campaign as shared until the server
-                                            // has durably accepted its first invitation.
-                                            if !proj.is_shared {
-                                                let mut updated = proj.clone();
-                                                updated.is_shared = true;
-                                                self.db.update_project(&updated)?;
-                                                self.db.add_project_member(
-                                                    &proj.id.to_string(),
-                                                    &self.identity.public_key,
-                                                    &self.user.as_ref().unwrap().username,
-                                                    "Owner",
-                                                )?;
-                                            }
-                                            self.db.add_project_member(
-                                                &proj.id.to_string(),
-                                                &id_str,
-                                                &name_str,
-                                                selected_role,
-                                            )?;
-                                            self.db.queue_full_state_sync()?;
-                                            crate::services::sync_engine::SyncEngine::new(
-                                                &self.db,
-                                                &self.identity,
-                                                &self.device_id,
-                                                Some(&self.server_url),
-                                            )?
-                                            .push_pending_only()?;
-                                            self.notifications.push(Notification::info(format!(
-                                                "Invitation sent to {}!",
-                                                name_str
-                                            )));
-                                        }
-                                        Err(e) => {
-                                            self.notifications.push(Notification::warning(
-                                                format!("Failed to send invitation: {}", e),
-                                            ));
+                                    match self.send_campaign_invitation(proj.id, &id_str, &name_str,
+                                        selected_role, recipient_key.as_deref().unwrap_or_default()) {
+                                        Ok(message) => self.notifications.push(Notification::info(message)),
+                                        Err(error) => {
+                                            self.notifications.push(Notification::warning(error.to_string()));
                                             return Ok(true);
                                         }
                                     }
@@ -10466,6 +10347,108 @@ impl App {
         Ok(false)
     }
 
+    pub(crate) fn send_campaign_invitation(
+        &self, project_id: Uuid, id_str: &str, name_str: &str, selected_role: &str, recipient_key: &str,
+    ) -> Result<String> {
+        let user = self.user.as_ref().ok_or_else(|| anyhow::anyhow!("Open Questline and complete onboarding first"))?;
+        let proj = self.db.get_projects()?.into_iter().find(|project| project.id == project_id
+            && !project.archived && !project.completed).ok_or_else(|| anyhow::anyhow!("Choose an active Campaign"))?;
+        if proj.is_shared {
+            anyhow::ensure!(self.db.get_member_role(&project_id.to_string(), &self.identity.public_key)?.as_deref() == Some("Owner"),
+                "Only the Campaign owner can invite Companions");
+        }
+        anyhow::ensure!(matches!(selected_role, "Steward" | "Companion" | "Observer"), "Choose a valid Fellowship role");
+        anyhow::ensure!(crate::background_sync::cloud_enabled(&self.db, &crate::services::config::Config::load()?)?, "Enable Cloud Sync before inviting a Companion");
+        anyhow::ensure!(self.db.get_setting("sync_restore_hold")?.as_deref() != Some("1"), "Restore the profile before inviting a Companion");
+        let client = crate::services::api_client::ApiClient::new(
+            &self.server_url,
+            self.identity.clone(),
+            &self.device_id,
+        );
+        let (routing_id, project_key) = self
+            .db
+            .ensure_project_encryption_key(&proj.id.to_string())?;
+        let (key_nonce, key_ciphertext) =
+            crate::services::encryption::wrap_project_key(
+                &self.identity,
+                recipient_key,
+                &routing_id,
+                &project_key,
+            )?;
+        let (project_name_nonce, project_name_ciphertext) =
+            crate::services::encryption::encrypt_project_payload(
+                &project_key,
+                &proj.name,
+                &format!("questline/fellowship/name/v1/{}", routing_id),
+            )?;
+        let (project_id_nonce, project_id_ciphertext) =
+            crate::services::encryption::encrypt_project_payload(
+                &project_key,
+                &proj.id.to_string(),
+                &format!("questline/fellowship/id/v1/{}", routing_id),
+            )?;
+        let inviter_encryption_key =
+            crate::services::encryption::fellowship_public_key(
+                &self.identity,
+            )?;
+        let body = serde_json::json!({
+            "project_id": proj.id.to_string(),
+            "project_name": "[encrypted]",
+            "invitee_identity": id_str,
+            "role": selected_role.to_string(),
+            "routing_id": routing_id,
+            "inviter_encryption_key": inviter_encryption_key,
+            "key_nonce": key_nonce,
+            "key_ciphertext": key_ciphertext,
+            "project_name_nonce": project_name_nonce,
+            "project_name_ciphertext": project_name_ciphertext,
+            "project_id_nonce": project_id_nonce,
+            "project_id_ciphertext": project_id_ciphertext
+        })
+        .to_string();
+        let response = client.send_request("POST", "invite", &body)?;
+        let receipt: serde_json::Value = serde_json::from_str(&response)?;
+        anyhow::ensure!(receipt["status"] == "success", "Questline did not confirm the invitation");
+        let publish = (|| -> Result<()> {
+            if !proj.is_shared {
+                let mut updated = proj.clone();
+                updated.is_shared = true;
+                self.db.update_project(&updated)?;
+                self.db.add_project_member(
+                    &proj.id.to_string(),
+                    &self.identity.public_key,
+                    &user.username,
+                    "Owner",
+                )?;
+            }
+            self.db.add_project_member(
+                &proj.id.to_string(),
+                id_str,
+                name_str,
+                selected_role,
+            )?;
+            self.db.queue_full_state_sync()?;
+            crate::services::sync_engine::SyncEngine::new(
+                &self.db, &self.identity, &self.device_id, Some(&self.server_url),
+            )?.push_pending_only()?;
+            Ok(())
+        })();
+        Ok(match publish {
+            Ok(()) => format!("Invitation sent to {name_str}."),
+            Err(_) => format!("Invitation sent to {name_str}. Campaign history still needs to sync."),
+        })
+    }
+
+    pub fn open_campaign_invitation(&mut self, id: Uuid) {
+        self.active_screen = ActiveScreen::Fellowship;
+        let projects = ordered_active_projects(&self.projects);
+        if let Some(index) = projects.iter().position(|project| project.id == id && !project.completed) {
+            self.show_campaign_invitation(index, 1);
+        } else {
+            self.notifications.push(Notification::warning("Choose an active Campaign to invite a Companion."));
+        }
+    }
+
     fn open_fellowship_sharing(&mut self) {
         let active_projects = ordered_active_projects(&self.projects);
         if active_projects.is_empty() {
@@ -10483,12 +10466,16 @@ impl App {
                     .position(|project| project.id == selected.id)
             })
             .unwrap_or(0);
+        self.show_campaign_invitation(default_proj_idx, 0);
+    }
+
+    fn show_campaign_invitation(&mut self, project_idx: usize, focus_idx: usize) {
         self.modal_state = ModalType::InviteMember {
             identity: String::new(),
             username: String::new(),
             role_idx: 1,
-            project_idx: default_proj_idx,
-            focus_idx: 0,
+            project_idx,
+            focus_idx,
         };
     }
 
@@ -10690,28 +10677,44 @@ impl App {
             return Ok(());
         }
 
+        if existing_note_id.is_none() && self.project_is_shared(project_id)
+            && !matches!(self.db.get_member_role(&project_id.to_string(), &self.identity.public_key)?.as_deref(),
+                Some("Owner" | "Steward" | "Companion"))
+        {
+            if let Some(state) = self.editor_state.as_mut() {
+                state.save_conflict = true;
+            }
+            self.notifications.push(Notification::warning(
+                "This Fellowship role cannot create Scrolls. Your draft is still open."
+            ));
+            return Ok(());
+        }
+
         let xp_service = XPService::new(&self.db);
         if let Some(note_id) = existing_note_id {
-            let mut note = Note {
-                id: note_id,
-                project_id: Some(project_id),
-                title: note_title,
-                markdown_content: content,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-                sharing_permission: "collaborative".to_string(),
-                codex_id: None,
-                owner_identity: None,
-            };
-            if let Ok(notes) = self.db.get_notes() {
-                if let Some(orig) = notes.iter().find(|n| n.id == note_id) {
-                    note.created_at = orig.created_at;
-                    note.sharing_permission = orig.sharing_permission.clone();
-                    note.codex_id = orig.codex_id;
-                    note.owner_identity = orig.owner_identity.clone();
+            if self.project_is_shared(project_id) || self.project_is_shared(state.saved_project_id) {
+                let saved = self.db.update_shared_scroll(
+                    note_id,
+                    &self.identity.public_key,
+                    (state.saved_project_id, &state.saved_title, &state.saved_content),
+                    (project_id, &note_title, &content),
+                )?;
+                if !saved {
+                    if let Some(state) = self.editor_state.as_mut() {
+                        state.save_conflict = true;
+                    }
+                    self.notifications.push(Notification::warning(
+                        "The shared Scroll changed or is read-only. Your draft is still open. Copy your edits before reopening the Scroll."
+                    ));
+                    return Ok(());
                 }
+            } else {
+                let mut note = self.db.get_note_by_id(note_id)?;
+                note.project_id = Some(project_id);
+                note.title = note_title.clone();
+                note.markdown_content = content;
+                self.db.update_note(&note)?;
             }
-            self.db.update_note(&note)?;
             if !silent_autosave {
                 if let Some(ref mut u) = self.user {
                     let mut xp_gain = 2;
@@ -10731,7 +10734,7 @@ impl App {
             let note = Note {
                 id: saved_note_id,
                 project_id: Some(project_id),
-                title: note_title,
+                title: note_title.clone(),
                 markdown_content: content,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
@@ -10771,6 +10774,7 @@ impl App {
             )?;
         }
         if let Some(state) = self.editor_state.as_mut() {
+            state.title = note_title;
             state.mark_saved(saved_note_id);
             if silent_autosave {
                 state.record_autosaved();
@@ -22882,10 +22886,14 @@ impl App {
             .map(|state| state.has_unsaved_changes())
             .unwrap_or(false);
         if editor_is_dirty {
-            if let Err(e) = self.save_editor_note(false, true) {
+            let result = self.save_editor_note(false, true);
+            if result.is_err() || self.editor_state.as_ref().is_some_and(|state| state.has_unsaved_changes()) {
                 self.modal_state = ModalType::None;
                 self.run_installer_on_exit = false;
-                self.sync_status_msg = format!("Final local save failed: {}", e);
+                self.sync_status_msg = result.err().map_or_else(
+                    || "Resolve the shared Scroll conflict before exit.".to_string(),
+                    |error| format!("Final local save failed: {error}"),
+                );
                 self.last_sync_status_time = Some(std::time::Instant::now());
                 self.notifications.push(Notification::warning(
                     "Exit paused because the open Scroll could not be saved.".to_string(),
@@ -23247,38 +23255,7 @@ impl App {
                         &device_id,
                     );
 
-                    // Pull pending invitations
-                    if let Ok(resp) = client.send_request("GET", "pending", "") {
-                        let Ok(_guard) = db.lock_sync() else { return; };
-                        let matches = db.get_setting("_profile_identity").ok().flatten()
-                            .and_then(|json| serde_json::from_str::<crate::services::Identity>(&json).ok())
-                            .is_none_or(|active| active.public_key == identity.public_key);
-                        if !matches { return; }
-                        if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&resp) {
-                            if let Some(list) = arr.as_array() {
-                                for inv in list {
-                                    if let Err(error) =
-                                        App::store_validated_server_invitation(&db, &identity, inv)
-                                    {
-                                        let invite_id = inv["id"].as_str().unwrap_or("unknown");
-                                        let warning_key =
-                                            format!("invalid_invitation_warning_{invite_id}");
-                                        if db.get_setting(&warning_key).ok().flatten().is_none() {
-                                            let _ = db.create_notification(
-                                                "fellowship_invitation_error",
-                                                "Invalid Fellowship invitation",
-                                                &format!(
-                                                    "An invitation was left pending because its encrypted envelope could not be verified: {error}"
-                                                ),
-                                                Some(invite_id),
-                                            );
-                                            let _ = db.set_setting(&warning_key, "1");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let _ = App::refresh_fellowship_invitations(&db, &client, false);
 
                     // Fellowship messages arrive as encrypted project-v1 sync events.
 
@@ -24475,32 +24452,55 @@ impl App {
         })
     }
 
+    pub(crate) fn refresh_fellowship_invitations(
+        db: &crate::database::Database,
+        client: &crate::services::ApiClient,
+        force: bool,
+    ) -> Result<()> {
+        const CHECKED_AT: &str = "fellowship_invites_checked_at";
+        if !force && db.get_setting(CHECKED_AT)?
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
+            .is_some_and(|checked| checked > Utc::now() - chrono::Duration::minutes(1))
+        {
+            return Ok(());
+        }
+        let raw = client.send_request("GET", "pending", "")?;
+        let invitations: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
+        let _guard = db.lock_sync()?;
+        let active = db.get_setting("_profile_identity")?
+            .and_then(|json| serde_json::from_str::<crate::services::Identity>(&json).ok());
+        if active.is_none_or(|identity| identity.public_key != client.identity.public_key)
+            || db.get_setting("cloud_sync_enabled")?.as_deref() == Some("false")
+        {
+            return Ok(());
+        }
+        for invitation in &invitations {
+            if let Err(error) = Self::store_validated_server_invitation(db, &client.identity, invitation) {
+                let id = invitation["id"].as_str().unwrap_or("unknown");
+                let warning = format!("invalid_invitation_warning_{id}");
+                if db.get_setting(&warning)?.is_none() {
+                    db.create_notification(
+                        "fellowship_invitation_error",
+                        "Invalid Fellowship invitation",
+                        &format!("An invitation was left pending because its encrypted envelope could not be verified: {error}"),
+                        Some(id),
+                    )?;
+                    db.set_setting(&warning, "1")?;
+                }
+            }
+        }
+        db.set_setting(CHECKED_AT, &Utc::now().to_rfc3339())?;
+        Ok(())
+    }
+
     pub fn pull_invitations_async(&self) {
         if self.config.sync_enabled {
-            let client = crate::services::api_client::ApiClient::new(
-                &self.server_url,
-                self.identity.clone(),
-                &self.device_id,
-            );
+            let client = crate::services::ApiClient::new(&self.server_url, self.identity.clone(), &self.device_id);
             if let Ok(storage_dir) = crate::storage::get_storage_dir() {
                 let db_path = storage_dir.join("questline.db");
-                let _ = std::thread::spawn(move || {
-                    if let Ok(resp_str) = client.send_request("GET", "pending", "") {
-                        if let Ok(server_invites) =
-                            serde_json::from_str::<serde_json::Value>(&resp_str)
-                        {
-                            if let Some(arr) = server_invites.as_array() {
-                                if let Ok(db) = crate::database::Database::new(&db_path) {
-                                    for inv_val in arr {
-                                        let _ = Self::store_validated_server_invitation(
-                                            &db,
-                                            &client.identity,
-                                            inv_val,
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                std::thread::spawn(move || {
+                    if let Ok(db) = crate::database::Database::new(&db_path) {
+                        let _ = Self::refresh_fellowship_invitations(&db, &client, true);
                     }
                 });
             }
@@ -25411,7 +25411,10 @@ impl App {
                     if self.external_notifications {
                         crate::services::notifications::send_system_notification_with_icon(
                             "Hydration Reminder",
-                            "Time to drink a glass of water!",
+                            &format!(
+                                "{}/{} today\nTime to drink a glass of water!",
+                                self.hydration_glasses, self.hydration_target,
+                            ),
                             false,
                             crate::services::notifications::NotificationIcon::Hydration,
                         );

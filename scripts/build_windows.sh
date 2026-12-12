@@ -24,7 +24,7 @@ DIST="dist/windows"
 echo "Building questline v${VERSION} for Windows (${TARGET})..."
 
 # Ensure the Rust target is installed
-if ! rustup target list --installed | grep -q "$TARGET"; then
+if ! rustup target list --installed | grep "$TARGET" >/dev/null; then
     echo "  Adding Rust target ${TARGET}..."
     rustup target add "$TARGET"
 fi

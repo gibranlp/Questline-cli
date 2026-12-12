@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "questline"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
